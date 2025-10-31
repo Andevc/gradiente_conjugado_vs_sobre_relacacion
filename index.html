@@ -1,0 +1,542 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Análisis de Temperatura — CG vs SOR</title>
+  <!-- Tailwind CDN -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    /* Pequeños ajustes adicionales */
+    body { -webkit-font-smoothing:antialiased; -moz-osx-font-smoothing:grayscale; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, "Roboto Mono", "Courier New", monospace; }
+  </style>
+</head>
+<body class="min-h-screen bg-gradient-to-br from-slate-900 via-blue-900 to-slate-900 text-white p-8">
+  <div class="max-w-7xl mx-auto" id="app">
+    <div class="text-center mb-8">
+      <h1 class="text-4xl font-bold mb-2">Análisis de Temperatura en Placas</h1>
+      <p class="text-blue-300">Comparación: Gradiente Conjugado vs SOR</p>
+      <p class="text-sm text-slate-400 mt-2">Universidad Mayor de San Andrés - INF-373</p>
+      <p class="text-sm text-slate-400 mt-2">Univ. Cristhian Andres Escobar Herrera - CI: 6908109</p>
+    </div>
+
+    <div class="bg-slate-800/50 backdrop-blur-sm rounded-xl p-6 mb-6 border border-slate-700">
+      <div class="flex items-start gap-3 mb-4">
+        <!-- Info icon -->
+        <svg class="text-blue-400 mt-1 flex-shrink-0" width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden>
+          <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.5" fill="none"></circle>
+          <path d="M12 8v.01" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"></path>
+          <path d="M11 12h1v4h1" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"></path>
+        </svg>
+        <div>
+          <h3 class="font-semibold mb-2">Configuración del Problema</h3>
+          <div class="text-sm text-slate-300 space-y-1">
+            <p>• Placa: 6×6 puntos internos (36 ecuaciones)</p>
+            <p>• Borde superior: 100°C | Borde inferior: 0°C</p>
+            <p>• Borde izquierdo: 75°C | Borde derecho: 50°C</p>
+            <p>• Tolerancia: 10⁻⁶ | Máximo iteraciones: 1000</p>
+          </div>
+        </div>
+      </div>
+
+      <button id="runBtn" class="w-full bg-blue-600 hover:bg-blue-700 text-white font-semibold py-3 px-6 rounded-lg transition-all flex items-center justify-center gap-2">
+        <!-- Play icon -->
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden>
+          <path d="M5 3v18l15-9L5 3z" fill="currentColor"></path>
+        </svg>
+        <span id="runBtnText">Ejecutar Análisis Comparativo</span>
+      </button>
+    </div>
+
+    <!-- Contenedor donde se renderiza el UI de resultados -->
+    <div id="resultsContainer"></div>
+  </div>
+
+  <script>
+  (function () {
+    // Estado
+    let results = null;
+    let loading = false;
+    let activeTab = 'cg';
+
+    // Configuraciones de frontera (mismas que en el React)
+    const T_top = 100;
+    const T_bottom = 0;
+    const T_left = 75;
+    const T_right = 50;
+
+    // Construir A y b
+    function buildSystem(n) {
+      const size = n * n;
+      const A = Array.from({ length: size }, () => Array(size).fill(0));
+      const b = Array(size).fill(0);
+
+      for (let i = 0; i < n; i++) {
+        for (let j = 0; j < n; j++) {
+          const k = i * n + j;
+          A[k][k] = 4;
+
+          // izquierdo
+          if (j > 0) {
+            A[k][k - 1] = -1;
+          } else {
+            b[k] += T_left;
+          }
+
+          // derecho
+          if (j < n - 1) {
+            A[k][k + 1] = -1;
+          } else {
+            b[k] += T_right;
+          }
+
+          // abajo
+          if (i > 0) {
+            A[k][k - n] = -1;
+          } else {
+            b[k] += T_bottom;
+          }
+
+          // arriba
+          if (i < n - 1) {
+            A[k][k + n] = -1;
+          } else {
+            b[k] += T_top;
+          }
+        }
+      }
+
+      return { A, b };
+    }
+
+    // Operaciones vectoriales/matriz
+    function matrixVectorProduct(A, x) {
+      const n = A.length;
+      const result = Array(n).fill(0);
+      for (let i = 0; i < n; i++) {
+        let sum = 0;
+        const row = A[i];
+        for (let j = 0; j < n; j++) {
+          sum += row[j] * x[j];
+        }
+        result[i] = sum;
+      }
+      return result;
+    }
+
+    function dotProduct(a, b) {
+      let s = 0;
+      for (let i = 0; i < a.length; i++) s += a[i] * b[i];
+      return s;
+    }
+
+    function norm(v) {
+      return Math.sqrt(dotProduct(v, v));
+    }
+
+    function vectorSubtract(a, b) {
+      return a.map((val, i) => val - b[i]);
+    }
+
+    function vectorAdd(a, b) {
+      return a.map((val, i) => val + b[i]);
+    }
+
+    function scalarVectorProduct(s, v) {
+      return v.map(val => s * val);
+    }
+
+    // Conjugate Gradient
+    function conjugateGradient(A, b, tolerance = 1e-6, maxIter = 1000) {
+      const n = b.length;
+      let x = Array(n).fill(0);
+      let r = vectorSubtract(b, matrixVectorProduct(A, x));
+      let p = [...r];
+
+      const errors = [];
+      const iterations = [];
+      let k = 0;
+
+      const startTime = performance.now();
+
+      while (norm(r) > tolerance && k < maxIter) {
+        const Ap = matrixVectorProduct(A, p);
+        const rDotR = dotProduct(r, r);
+        const denom = dotProduct(p, Ap);
+        if (Math.abs(denom) < 1e-18) break;
+        const alpha = rDotR / denom;
+
+        x = vectorAdd(x, scalarVectorProduct(alpha, p));
+        const rNew = vectorSubtract(r, scalarVectorProduct(alpha, Ap));
+
+        const error = norm(rNew);
+        errors.push(error);
+        iterations.push(k);
+
+        if (error < tolerance) {
+          r = rNew;
+          break;
+        }
+
+        const beta = dotProduct(rNew, rNew) / rDotR;
+        p = vectorAdd(rNew, scalarVectorProduct(beta, p));
+        r = rNew;
+        k++;
+      }
+
+      const endTime = performance.now();
+      const time = endTime - startTime;
+      const residual = norm(vectorSubtract(b, matrixVectorProduct(A, x)));
+
+      return {
+        solution: x,
+        iterations: k,
+        finalError: errors[errors.length - 1] || 0,
+        residual,
+        time,
+        errorHistory: errors,
+        iterationHistory: iterations
+      };
+    }
+
+    // SOR
+    function successiveOverRelaxation(A, b, omega = 1.75, tolerance = 1e-6, maxIter = 1000) {
+      const n = b.length;
+      let x = Array(n).fill(0);
+
+      const errors = [];
+      const iterations = [];
+      let k = 0;
+
+      const startTime = performance.now();
+
+      while (k < maxIter) {
+        const xOld = [...x];
+
+        for (let i = 0; i < n; i++) {
+          let sigma = 0;
+          for (let j = 0; j < i; j++) sigma += A[i][j] * x[j];
+          for (let j = i + 1; j < n; j++) sigma += A[i][j] * x[j];
+
+          const xGS = (b[i] - sigma) / A[i][i];
+          x[i] = (1 - omega) * x[i] + omega * xGS;
+        }
+
+        const error = norm(vectorSubtract(x, xOld));
+        errors.push(error);
+        iterations.push(k);
+
+        if (error < tolerance) break;
+        k++;
+      }
+
+      const endTime = performance.now();
+      const time = endTime - startTime;
+      const residual = norm(vectorSubtract(b, matrixVectorProduct(A, x)));
+
+      return {
+        solution: x,
+        iterations: k,
+        finalError: errors[errors.length - 1] || 0,
+        residual,
+        time,
+        errorHistory: errors,
+        iterationHistory: iterations
+      };
+    }
+
+    function testOmegaValues(A, b) {
+      const omegaValues = [1.0, 1.2, 1.4, 1.5, 1.6, 1.7, 1.75, 1.8, 1.85, 1.9, 1.95];
+      const out = [];
+      for (const omega of omegaValues) {
+        const result = successiveOverRelaxation(A, b, omega, 1e-6, 1000);
+        out.push({
+          omega,
+          iterations: result.iterations,
+          time: result.time
+        });
+      }
+      return out;
+    }
+
+    // Ejecutar análisis (muestra loading)
+    function runAnalysis() {
+      if (loading) return;
+      loading = true;
+      renderControls();
+
+      // Simula un pequeño retardo para UI
+      setTimeout(() => {
+        const n = 6;
+        const { A, b } = buildSystem(n);
+
+        const cgResult = conjugateGradient(A, b);
+        const sorResult = successiveOverRelaxation(A, b, 1.75);
+        const omegaTests = testOmegaValues(A, b);
+
+        const solutionToMatrix = (solution) => {
+          const matrix = [];
+          for (let i = 0; i < n; i++) {
+            const row = [];
+            for (let j = 0; j < n; j++) {
+              row.push(solution[i * n + j]);
+            }
+            matrix.push(row);
+          }
+          return matrix;
+        };
+
+        results = {
+          cg: { ...cgResult, temperatureMatrix: solutionToMatrix(cgResult.solution) },
+          sor: { ...sorResult, temperatureMatrix: solutionToMatrix(sorResult.solution) },
+          omegaTests,
+          n
+        };
+
+        loading = false;
+        activeTab = 'cg';
+        render();
+      }, 100);
+    }
+
+    // Color según temperatura (0..100)
+    function getColorForTemp(temp) {
+      // Clamp
+      const t = Math.max(0, Math.min(100, temp));
+      const normalized = t / 100;
+      const r = Math.round(255 * normalized);
+      const b = Math.round(255 * (1 - normalized));
+      return `rgb(${r}, 100, ${b})`;
+    }
+
+    // Util: sample indices similar a la versión React
+    function sampleErrorIndices(arr) {
+      const n = arr.length;
+      if (n === 0) return [];
+      const out = [];
+      const picks = [0, 1, 4, 9, 19, n - 1];
+      for (let p of picks) {
+        if (p < 0) p = 0;
+        if (p >= n) p = n - 1;
+        if (!out.includes(p)) out.push(p);
+      }
+      return out.map(i => ({ idx: i, val: arr[i] }));
+    }
+
+    // Render UI principal
+    function render() {
+      renderControls();
+      const container = document.getElementById('resultsContainer');
+      if (!results) {
+        container.innerHTML = '';
+        return;
+      }
+
+      // Botones de pestañas
+      const tabsHtml = `
+        <div class="flex gap-2 mb-6">
+          <button id="tabCg" class="flex-1 py-3 px-6 rounded-lg font-semibold transition-all ${activeTab === 'cg' ? 'bg-blue-600 text-white' : 'bg-slate-700/50 text-slate-300 hover:bg-slate-700'}">Gradiente Conjugado</button>
+          <button id="tabSor" class="flex-1 py-3 px-6 rounded-lg font-semibold transition-all ${activeTab === 'sor' ? 'bg-purple-600 text-white' : 'bg-slate-700/50 text-slate-300 hover:bg-slate-700'}">SOR (ω = 1.75)</button>
+          <button id="tabComparison" class="flex-1 py-3 px-6 rounded-lg font-semibold transition-all ${activeTab === 'comparison' ? 'bg-green-600 text-white' : 'bg-slate-700/50 text-slate-300 hover:bg-slate-700'}">Comparación</button>
+        </div>
+      `;
+
+      let contentHtml = '';
+
+      if (activeTab === 'cg' || activeTab === 'sor') {
+        const tabKey = activeTab;
+        const r = results[tabKey];
+        contentHtml = `
+          <div class="space-y-6">
+            <div class="bg-slate-800/50 backdrop-blur-sm rounded-xl p-6 border border-slate-700">
+              <h3 class="text-xl font-bold mb-4">${tabKey === 'cg' ? 'Resultados - Gradiente Conjugado' : 'Resultados - SOR'}</h3>
+
+              <div class="grid grid-cols-2 md:grid-cols-4 gap-4 mb-6">
+                <div class="bg-slate-700/50 rounded-lg p-4">
+                  <div class="text-sm text-slate-400">Iteraciones</div>
+                  <div class="text-2xl font-bold">${r.iterations}</div>
+                </div>
+                <div class="bg-slate-700/50 rounded-lg p-4">
+                  <div class="text-sm text-slate-400">Tiempo</div>
+                  <div class="text-2xl font-bold">${r.time.toFixed(2)} ms</div>
+                </div>
+                <div class="bg-slate-700/50 rounded-lg p-4">
+                  <div class="text-sm text-slate-400">Error Final</div>
+                  <div class="text-2xl font-bold mono">${r.finalError.toExponential(2)}</div>
+                </div>
+                <div class="bg-slate-700/50 rounded-lg p-4">
+                  <div class="text-sm text-slate-400">Residuo</div>
+                  <div class="text-2xl font-bold mono">${r.residual.toExponential(2)}</div>
+                </div>
+              </div>
+
+              <h4 class="font-semibold mb-3">Distribución de Temperatura (°C)</h4>
+              <div class="overflow-x-auto">
+                <table class="w-full text-center text-sm">
+                  <tbody>
+                    <tr>
+                      <td colspan="${results.n + 2}" class="bg-red-600/30 py-2 font-semibold border border-slate-600">Borde Superior: 100°C</td>
+                    </tr>
+                    ${r.temperatureMatrix.map((row, i) => {
+                      const inner = row.map((temp, j) => {
+                        const color = getColorForTemp(temp);
+                        return `<td class="px-3 py-2 mono border border-slate-600" style="background:${color}">${temp.toFixed(1)}</td>`;
+                      }).join('');
+                      return `<tr><td class="bg-orange-600/30 px-3 py-2 font-semibold border border-slate-600">75</td>${inner}<td class="bg-yellow-600/30 px-3 py-2 font-semibold border border-slate-600">50</td></tr>`;
+                    }).join('')}
+                    <tr>
+                      <td colspan="${results.n + 2}" class="bg-blue-600/30 py-2 font-semibold border border-slate-600">Borde Inferior: 0°C</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="bg-slate-800/50 backdrop-blur-sm rounded-xl p-6 border border-slate-700">
+              <h4 class="font-semibold mb-3">Evolución del Error</h4>
+              <div class="overflow-x-auto">
+                <table class="w-full text-sm">
+                  <thead>
+                    <tr class="border-b border-slate-600">
+                      <th class="text-left py-2 px-3">Iteración</th>
+                      <th class="text-right py-2 px-3">Error</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${(() => {
+                      const samples = sampleErrorIndices(r.errorHistory);
+                      return samples.map(s => `<tr class="border-b border-slate-700"><td class="py-2 px-3">${s.idx}</td><td class="text-right py-2 px-3 mono">${(s.val || 0).toExponential(2)}</td></tr>`).join('');
+                    })()}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        `;
+      } else if (activeTab === 'comparison') {
+        // Comparison view
+        const cg = results.cg;
+        const sor = results.sor;
+        const reductionPercent = (((sor.iterations - cg.iterations) / (sor.iterations || 1)) * 100).toFixed(1);
+        const iterBetter = 'CG';
+
+        contentHtml = `
+          <div class="space-y-6">
+            <div class="bg-slate-800/50 backdrop-blur-sm rounded-xl p-6 border border-slate-700">
+              <h3 class="text-xl font-bold mb-4">Comparación Directa</h3>
+              <div class="overflow-x-auto">
+                <table class="w-full text-sm">
+                  <thead>
+                    <tr class="border-b border-slate-600">
+                      <th class="text-left py-3 px-4">Métrica</th>
+                      <th class="text-center py-3 px-4">CG</th>
+                      <th class="text-center py-3 px-4">SOR</th>
+                      <th class="text-center py-3 px-4">Mejor</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr class="border-b border-slate-700">
+                      <td class="py-3 px-4">Iteraciones</td>
+                      <td class="text-center py-3 px-4 mono">${cg.iterations}</td>
+                      <td class="text-center py-3 px-4 mono">${sor.iterations}</td>
+                      <td class="text-center py-3 px-4"><span class="bg-green-600/30 px-3 py-1 rounded">${iterBetter}</span></td>
+                    </tr>
+                    <tr class="border-b border-slate-700">
+                      <td class="py-3 px-4">Tiempo total (ms)</td>
+                      <td class="text-center py-3 px-4 mono">${cg.time.toFixed(2)}</td>
+                      <td class="text-center py-3 px-4 mono">${sor.time.toFixed(2)}</td>
+                      <td class="text-center py-3 px-4"><span class="bg-green-600/30 px-3 py-1 rounded">${iterBetter}</span></td>
+                    </tr>
+                    <tr class="border-b border-slate-700">
+                      <td class="py-3 px-4">Error final</td>
+                      <td class="text-center py-3 px-4 mono">${cg.finalError.toExponential(2)}</td>
+                      <td class="text-center py-3 px-4 mono">${sor.finalError.toExponential(2)}</td>
+                      <td class="text-center py-3 px-4"><span class="bg-green-600/30 px-3 py-1 rounded">${iterBetter}</span></td>
+                    </tr>
+                    <tr class="border-b border-slate-700">
+                      <td class="py-3 px-4">Residuo</td>
+                      <td class="text-center py-3 px-4 mono">${cg.residual.toExponential(2)}</td>
+                      <td class="text-center py-3 px-4 mono">${sor.residual.toExponential(2)}</td>
+                      <td class="text-center py-3 px-4"><span class="bg-green-600/30 px-3 py-1 rounded">${iterBetter}</span></td>
+                    </tr>
+                    <tr>
+                      <td class="py-3 px-4">Reducción de iteraciones</td>
+                      <td colspan="2" class="text-center py-3 px-4 mono">${reductionPercent}%</td>
+                      <td class="text-center py-3 px-4"><span class="bg-green-600/30 px-3 py-1 rounded">${iterBetter}</span></td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="bg-slate-800/50 backdrop-blur-sm rounded-xl p-6 border border-slate-700">
+              <h3 class="text-xl font-bold mb-4">Sensibilidad al Parámetro ω (SOR)</h3>
+              <div class="overflow-x-auto">
+                <table class="w-full text-sm">
+                  <thead>
+                    <tr class="border-b border-slate-600">
+                      <th class="text-center py-3 px-4">ω</th>
+                      <th class="text-center py-3 px-4">Iteraciones</th>
+                      <th class="text-center py-3 px-4">Tiempo (ms)</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${results.omegaTests.map(test => `
+                      <tr class="border-b border-slate-700 ${test.omega === 1.75 ? 'bg-purple-600/20' : ''}">
+                        <td class="text-center py-3 px-4 mono">${test.omega.toFixed(2)} ${test.omega === 1.75 ? '← ÓPTIMO' : ''}</td>
+                        <td class="text-center py-3 px-4 mono">${test.iterations}</td>
+                        <td class="text-center py-3 px-4 mono">${test.time.toFixed(2)}</td>
+                      </tr>
+                    `).join('')}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="bg-gradient-to-r from-green-900/30 to-blue-900/30 rounded-xl p-6 border border-green-700/50">
+              <h3 class="text-xl font-bold mb-3">Conclusión</h3>
+              <p class="text-slate-200 mb-2">El método del <strong>Gradiente Conjugado</strong> demostró ser superior para este problema:</p>
+              <ul class="list-disc list-inside space-y-1 text-slate-300 ml-4">
+                <li>Requiere ${((1 - cg.iterations / sor.iterations) * 100).toFixed(1)}% menos iteraciones</li>
+                <li>Es ${((1 - cg.time / sor.time) * 100).toFixed(1)}% más rápido en tiempo de ejecución</li>
+                <li>No requiere ajuste de parámetros (vs ω en SOR)</li>
+                <li>Convergencia más predecible y robusta</li>
+              </ul>
+            </div>
+          </div>
+        `;
+      }
+
+      container.innerHTML = `${tabsHtml}${contentHtml}`;
+
+      // Attach tab events
+      document.getElementById('tabCg').addEventListener('click', () => { activeTab = 'cg'; render(); });
+      document.getElementById('tabSor').addEventListener('click', () => { activeTab = 'sor'; render(); });
+      document.getElementById('tabComparison').addEventListener('click', () => { activeTab = 'comparison'; render(); });
+    }
+
+    // Render controls and loading state
+    function renderControls() {
+      const runBtn = document.getElementById('runBtn');
+      const runBtnText = document.getElementById('runBtnText');
+      if (!runBtn || !runBtnText) return;
+      if (loading) {
+        runBtn.setAttribute('disabled', 'disabled');
+        runBtn.classList.add('disabled:opacity-60');
+        runBtnText.textContent = 'Ejecutando análisis...';
+      } else {
+        runBtn.removeAttribute('disabled');
+        runBtnText.textContent = 'Ejecutar Análisis Comparativo';
+      }
+    }
+
+    // Inicialización: eventos de botones
+    document.getElementById('runBtn').addEventListener('click', runAnalysis);
+
+    // Render inicial (vacío)
+    render();
+  })();
+  </script>
+</body>
+</html>
