@@ -1,0 +1,1 @@
+# gradiente_conjugado_vs_sobre_relacacion
